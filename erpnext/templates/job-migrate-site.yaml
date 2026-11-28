@@ -41,44 +41,153 @@ spec:
             list_sites() {
               {{- include "erpnext.migrate.siteList" . | nindent 14 }}
             }
-            list_sites > /tmp/sites.txt
-            : > /tmp/failed.txt
-            echo "Migrating $(wc -l < /tmp/sites.txt) site(s), {{ $parallelism }} at a time"
+            # All job state lives in shell variables, so nothing is written to the container filesystem
+            # and the job works with a read-only root filesystem.
+            # `wait -n -p` (used below) needs bash 5.1+.
+            if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 501 )); then
+              echo "bash 5.1 or newer is required, found $BASH_VERSION"
+              exit 1
+            fi
+            mapfile -t sites < <(list_sites)
+            if [ "${#sites[@]}" -eq 0 ]; then
+              # A job that migrates nothing must not look successful (e.g. a sitesRegex typo or an empty sites volume).
+              echo "[FAILED] No sites selected (jobs.migrate.mode={{ .Values.jobs.migrate.mode }}), nothing was migrated"
+              exit 1
+            fi
+            echo "Migrating ${#sites[@]} site(s), {{ $parallelism }} at a time"
 
-            # Output is streamed live with a [site] prefix. A site whose migration fails
-            # stays in maintenance mode; the others continue.
+            # Prints "on" if the site is in maintenance mode right now, "off" otherwise. Same rule as frappe:
+            # site_config.json overrides common_site_config.json and any truthy value means on.
+            # Fails if the site's config cannot be read.
+            maintenance_mode_of() {
+              local configs=()
+              if [ -f sites/common_site_config.json ]; then configs+=(sites/common_site_config.json); fi
+              configs+=("sites/$1/site_config.json")
+              jq -rs 'add | .maintenance_mode
+                | if . == null or . == false or . == 0 or . == "" or . == [] or . == {} then "off" else "on" end' \
+                "${configs[@]}"
+            }
+
+            # Output is streamed live with a [site] prefix. Returns non-zero if the site failed;
+            # a failed site stays in maintenance mode. A site that was already in maintenance mode
+            # (keep_maintenance=1, e.g. a suspended site) is migrated but never taken out of it.
             migrate_site() {
               set -o pipefail
-              local site="$1"
-              if { bench --site "$site" set-maintenance-mode on \
+              local site="$1" keep_maintenance="$2"
+              {
+                if [ "$keep_maintenance" = 1 ]; then
+                  echo "Already in maintenance mode, it stays on after the migration"
+                else
+                  bench --site "$site" set-maintenance-mode on
+                fi \
                 && bench --site "$site" migrate{{ if .Values.jobs.migrate.skipFailing }} --skip-failing{{ end }} \
-                && bench --site "$site" set-maintenance-mode off; } 2>&1 | sed -u "s|^|[$site] |"; then
+                && if [ "$keep_maintenance" = 1 ]; then :; else bench --site "$site" set-maintenance-mode off; fi
+              } 2>&1 | sed -u "s|^|[$site] |"
+            }
+
+            ok=()
+            kept_in_maintenance=()
+            failed=()
+            interrupted=()
+            # Failures that are not a single site's migration, kept for the summary.
+            other_failures=()
+            record_failure() { echo "[FAILED] $1"; other_failures+=("$1"); }
+            declare -A running=()  # pid -> site
+            declare -A handled=()  # site -> 1 once it was started or skipped
+            declare -A keep=()     # site -> 1 if it was already in maintenance mode
+            # Records the result of the migration of one finished site.
+            record_result() {
+              local site="$1" code="$2"
+              if [ "$code" -eq 0 ]; then
                 echo "[OK] $site"
+                ok+=("$site")
+                if [ "${keep[$site]:-}" = 1 ]; then kept_in_maintenance+=("$site"); fi
               else
-                echo "[FAILED] $site (left in maintenance mode)"
-                echo "$site" >> /tmp/failed.txt
+                echo "[FAILED] $site (exit code $code, left in maintenance mode)"
+                failed+=("$site")
               fi
             }
-            export -f migrate_site
-            exit_code=0
-            # Not left to set -e: a worker killed mid-migration must not skip the cache clear below.
-            xargs -r -P {{ $parallelism }} -I{} bash -c 'migrate_site "$1"' _ {} < /tmp/sites.txt \
-              || { echo "[FAILED] migration workers (xargs exit code $?)"; exit_code=1; }
+            # Waits for the next running migration to finish and records its result.
+            collect_one() {
+              local pid code=0 site
+              wait -n -p pid "${!running[@]}" || code=$?
+              site="${running[$pid]}"
+              unset "running[$pid]"
+              record_result "$site" "$code"
+            }
+
+            # Prints "  <label>: N site(s): a b c" when at least one site is given.
+            print_sites() {
+              local label="$1"
+              shift
+              if [ "$#" -gt 0 ]; then echo "  $label: $# site(s): $*"; fi
+            }
+            print_summary() {
+              local not_started=() site
+              for site in "${sites[@]}"; do
+                if [ -z "${handled[$site]:-}" ]; then not_started+=("$site"); fi
+              done
+              echo "Summary: ${#ok[@]} of ${#sites[@]} site(s) migrated"
+              print_sites "Migrated" "${ok[@]}"
+              print_sites "Migrated, kept in maintenance mode because it was already on" "${kept_in_maintenance[@]}"
+              print_sites "Migration failed, left in maintenance mode" "${failed[@]}"
+              print_sites "Interrupted, left in maintenance mode" "${interrupted[@]}"
+              print_sites "Not started" "${not_started[@]}"
+              for failure in "${other_failures[@]}"; do echo "  Failed: $failure"; done
+            }
+
+            # bash runs as PID 1, which ignores SIGTERM unless it is trapped. On pod deletion or eviction,
+            # stop every running migration, report what was cut off and exit, instead of being killed
+            # without a summary when the grace period ends. Interrupted sites stay in maintenance mode.
+            # The handler runs at once while waiting for migrations; during the cache flush it runs when
+            # the current bench command finishes.
+            on_term() {
+              trap '' TERM
+              echo "[FAILED] Received SIGTERM, stopping ${#running[@]} running migration(s)"
+              # Without job control every child shares this shell's process group, so this reaches
+              # the migrate subshells and the bench processes they started. The shell ignores it.
+              kill -TERM 0 2>/dev/null || true
+              local pid
+              for pid in "${!running[@]}"; do
+                if wait "$pid"; then
+                  record_result "${running[$pid]}" 0
+                else
+                  echo "[INTERRUPTED] ${running[$pid]}"
+                  interrupted+=("${running[$pid]}")
+                fi
+              done
+              running=()
+              print_summary
+              exit 143
+            }
+            trap on_term TERM
+
+            for site in "${sites[@]}"; do
+              if [ "${#running[@]}" -ge {{ $parallelism }} ]; then collect_one; fi
+              handled[$site]=1
+              if ! mode=$(maintenance_mode_of "$site"); then
+                record_failure "$site: could not read maintenance_mode from its site config, not migrated"
+                continue
+              fi
+              if [ "$mode" = on ]; then keep[$site]=1; fi
+              migrate_site "$site" "${keep[$site]:-0}" &
+              running[$!]="$site"
+            done
+            while [ "${#running[@]}" -gt 0 ]; do collect_one; done
             {{- if .Values.jobs.migrate.enableCacheFlush }}
             # Both commands always run, whatever the migration result or the other command's result.
-            # A failure fails the job, but only after the migration summary below.
+            # A failure fails the job, but only after the summary below.
             echo "Clearing website cache and cache for all sites..."
             bench --site all clear-website-cache \
-              || { echo "[FAILED] bench --site all clear-website-cache (exit code $?)"; exit_code=1; }
+              || record_failure "bench --site all clear-website-cache (exit code $?)"
             bench --site all clear-cache \
-              || { echo "[FAILED] bench --site all clear-cache (exit code $?)"; exit_code=1; }
+              || record_failure "bench --site all clear-cache (exit code $?)"
             {{- end }}
-            if [ -s /tmp/failed.txt ]; then
-              echo "Migration failed for $(wc -l < /tmp/failed.txt) site(s):"
-              cat /tmp/failed.txt
-              exit_code=1
+
+            print_summary
+            if [ "${#failed[@]}" -gt 0 ] || [ "${#other_failures[@]}" -gt 0 ]; then
+              exit 1
             fi
-            exit $exit_code
         resources:
           {{- toYaml .Values.jobs.migrate.resources | nindent 10 }}
         securityContext:
