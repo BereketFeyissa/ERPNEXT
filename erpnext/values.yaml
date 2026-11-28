@@ -460,6 +460,9 @@ jobs:
     # Number of sites migrated at the same time (must be >= 1). A site whose migration fails is
     # left in maintenance mode, the remaining sites continue and the job exits non-zero at the end.
     # Parallel migrations share this job's `resources` and the database, so size them to match.
+    # A site that is already in maintenance mode (e.g. suspended) is migrated but stays in maintenance
+    # mode. The job fails when no site is selected. On SIGTERM it stops the running migrations (those
+    # sites stay in maintenance mode), prints the summary and exits.
     parallelism: 1
     backoffLimit: 0
     resources: {}

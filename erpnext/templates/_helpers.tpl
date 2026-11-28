@@ -106,7 +106,7 @@ Fails the render when the mode is unknown or the value it needs is empty.
 echo {{ required "jobs.migrate.siteName is required when jobs.migrate.mode is \"single\"" .Values.jobs.migrate.siteName | quote }}
 {{- else if eq .Values.jobs.migrate.mode "list" -}}
 {{- if not .Values.jobs.migrate.sites }}{{ fail "jobs.migrate.sites must not be empty when jobs.migrate.mode is \"list\"" }}{{ end -}}
-printf '%s\n'{{ range .Values.jobs.migrate.sites }} {{ . | quote }}{{ end }}
+printf '%s\n'{{ range uniq .Values.jobs.migrate.sites }} {{ . | quote }}{{ end }}
 {{- else if not (has .Values.jobs.migrate.mode (list "all" "regex")) -}}
 {{- fail (printf "jobs.migrate.mode must be one of single, all, regex, list (got %q)" .Values.jobs.migrate.mode) -}}
 {{- else -}}
