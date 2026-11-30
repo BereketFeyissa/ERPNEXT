@@ -38,12 +38,11 @@ spec:
             set -e
             # Flush bench output line by line so it reaches the pod log while the migration runs.
             export PYTHONUNBUFFERED=1
-            # frappe logs to stderr instead of the shared logs/*.log files, which the job then prints with
-            # its [site] prefix. Python's RotatingFileHandler is not safe across processes: parallel
-            # migrations (and the app pods on the same logs volume) rotating logs/database.log at the same
-            # time raised "--- Logging error --- FileNotFoundError" and lost log records. Every DDL statement
-            # a migration runs is logged at WARNING, so it now appears in the job log under its site.
-            # frappe treats any non-empty value as on (frappe/utils/logger.py, v15).
+            # frappe logs to stderr instead of its rotating logs/*.log files (frappe/utils/logger.py, v15;
+            # any non-empty value means on). Python's RotatingFileHandler is not safe across processes:
+            # parallel migrations, and the app pods on the same logs volume, rotating one file at the same
+            # time raised "--- Logging error ---" and lost log records. migrate_site writes each site's
+            # stderr to that site's own file, so every log file has exactly one writer and none rotates.
             export FRAPPE_STREAM_LOGGING=1
             list_sites() {
               {{- include "erpnext.migrate.siteList" . | nindent 14 }}
@@ -75,16 +74,45 @@ spec:
                 "${configs[@]}"
             }
 
-            # Output is streamed live with a [site] prefix. frappe's progress bars redraw with \r, which
-            # left every redraw in one log line (some over 70 KB); sed keeps only the text after the
-            # last \r, i.e. the final state. Log records end with \n, so none are dropped.
-            # Returns non-zero if the site failed;
-            # a failed site stays in maintenance mode. A site that was already in maintenance mode
+            # Prefixes each line with [site]. frappe's progress bars redraw with \r, which left every
+            # redraw in one log line (some over 70 KB); sed keeps only the text after the last \r,
+            # i.e. the final state.
+            prefix_output() {
+              sed -u -e 's/\r$//' -e 's/.*\r//' -e "s|^|[$1] |"
+            }
+
+            # Prints one line counting what a site's migrate.log holds, then the first line of every record
+            # that is not a DDL statement and every traceback, so nothing beyond DDL hides in the file.
+            # frappe's record format: "<date> <time>,<ms> <LEVEL> <module> <message>".
+            summarize_frappe_log() {
+              local file="$1" records ddl tracebacks
+              records=$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8},[0-9]+ [A-Z]+ ' "$file" || true)
+              ddl=$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8},[0-9]+ WARNING database DDL Query made to DB:' "$file" || true)
+              tracebacks=$(grep -c '^Traceback (most recent call last):' "$file" || true)
+              echo "frappe log: $ddl DDL statement(s), $((records - ddl)) other record(s), $tracebacks traceback(s) in $file"
+              grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8},[0-9]+ [A-Z]+ |^Traceback \(most recent call last\):' "$file" \
+                | grep -v ' WARNING database DDL Query made to DB:' || true
+            }
+
+            # bench's stdout (progress, steps and, with skipFailing, skipped patches and their tracebacks)
+            # is streamed live to the job log with a [site] prefix. Its stderr (frappe's log records, e.g.
+            # every DDL statement, and tracebacks) goes to sites/<site>/logs/migrate.log; the previous run's
+            # file is kept as migrate.log.1, so only the last two runs exist. After each site the job log
+            # gets summarize_frappe_log's lines; if the site failed, the end of the file too. One writer per
+            # site, so no two processes ever share or rotate these files. Returns non-zero if the site
+            # failed; a failed site stays in maintenance mode. A site that was already in maintenance mode
             # (keep_maintenance=1, e.g. a suspended site) is migrated but never taken out of it.
             migrate_site() {
               set -o pipefail
-              local site="$1" keep_maintenance="$2"
+              local site="$1" keep_maintenance="$2" code=0
+              local frappe_log="sites/$site/logs/migrate.log"
+              if ! mkdir -p "sites/$site/logs"; then
+                echo "cannot create sites/$site/logs" | prefix_output "$site"
+                return 1
+              fi
+              mv -f "$frappe_log" "$frappe_log.1" 2>/dev/null || true
               {
+                echo "migrate job started $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >&2
                 if [ "$keep_maintenance" = 1 ]; then
                   echo "Already in maintenance mode, it stays on after the migration"
                 else
@@ -92,7 +120,15 @@ spec:
                 fi \
                 && bench --site "$site" migrate{{ if .Values.jobs.migrate.skipFailing }} --skip-failing{{ end }} \
                 && if [ "$keep_maintenance" = 1 ]; then :; else bench --site "$site" set-maintenance-mode off; fi
-              } 2>&1 | sed -u -e 's/\r$//' -e 's/.*\r//' -e "s|^|[$site] |"
+              } 2>"$frappe_log" | prefix_output "$site" || code=$?
+              {
+                summarize_frappe_log "$frappe_log"
+                if [ "$code" -ne 0 ]; then
+                  echo "Last 100 lines of $frappe_log:"
+                  tail -n 100 "$frappe_log"
+                fi
+              } | prefix_output "$site"
+              return "$code"
             }
 
             ok=()
