@@ -38,6 +38,13 @@ spec:
             set -e
             # Flush bench output line by line so it reaches the pod log while the migration runs.
             export PYTHONUNBUFFERED=1
+            # frappe logs to stderr instead of the shared logs/*.log files, which the job then prints with
+            # its [site] prefix. Python's RotatingFileHandler is not safe across processes: parallel
+            # migrations (and the app pods on the same logs volume) rotating logs/database.log at the same
+            # time raised "--- Logging error --- FileNotFoundError" and lost log records. Every DDL statement
+            # a migration runs is logged at WARNING, so it now appears in the job log under its site.
+            # frappe treats any non-empty value as on (frappe/utils/logger.py, v15).
+            export FRAPPE_STREAM_LOGGING=1
             list_sites() {
               {{- include "erpnext.migrate.siteList" . | nindent 14 }}
             }
@@ -68,7 +75,10 @@ spec:
                 "${configs[@]}"
             }
 
-            # Output is streamed live with a [site] prefix. Returns non-zero if the site failed;
+            # Output is streamed live with a [site] prefix. frappe's progress bars redraw with \r, which
+            # left every redraw in one log line (some over 70 KB); sed keeps only the text after the
+            # last \r, i.e. the final state. Log records end with \n, so none are dropped.
+            # Returns non-zero if the site failed;
             # a failed site stays in maintenance mode. A site that was already in maintenance mode
             # (keep_maintenance=1, e.g. a suspended site) is migrated but never taken out of it.
             migrate_site() {
@@ -82,7 +92,7 @@ spec:
                 fi \
                 && bench --site "$site" migrate{{ if .Values.jobs.migrate.skipFailing }} --skip-failing{{ end }} \
                 && if [ "$keep_maintenance" = 1 ]; then :; else bench --site "$site" set-maintenance-mode off; fi
-              } 2>&1 | sed -u "s|^|[$site] |"
+              } 2>&1 | sed -u -e 's/\r$//' -e 's/.*\r//' -e "s|^|[$site] |"
             }
 
             ok=()
