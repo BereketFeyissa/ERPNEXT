@@ -75,7 +75,10 @@ spec:
                 "${configs[@]}"
             }
 
-            # Output is streamed live with a [site] prefix. Returns non-zero if the site failed;
+            # Output is streamed live with a [site] prefix. frappe's progress bars redraw with \r, which
+            # left every redraw in one log line (some over 70 KB); sed keeps only the text after the
+            # last \r, i.e. the final state. Log records end with \n, so none are dropped.
+            # Returns non-zero if the site failed;
             # a failed site stays in maintenance mode. A site that was already in maintenance mode
             # (keep_maintenance=1, e.g. a suspended site) is migrated but never taken out of it.
             migrate_site() {
@@ -89,7 +92,7 @@ spec:
                 fi \
                 && bench --site "$site" migrate{{ if .Values.jobs.migrate.skipFailing }} --skip-failing{{ end }} \
                 && if [ "$keep_maintenance" = 1 ]; then :; else bench --site "$site" set-maintenance-mode off; fi
-              } 2>&1 | sed -u "s|^|[$site] |"
+              } 2>&1 | sed -u -e 's/\r$//' -e 's/.*\r//' -e "s|^|[$site] |"
             }
 
             ok=()
