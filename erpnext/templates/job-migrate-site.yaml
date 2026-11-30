@@ -38,6 +38,13 @@ spec:
             set -e
             # Flush bench output line by line so it reaches the pod log while the migration runs.
             export PYTHONUNBUFFERED=1
+            # frappe logs to stderr instead of the shared logs/*.log files, which the job then prints with
+            # its [site] prefix. Python's RotatingFileHandler is not safe across processes: parallel
+            # migrations (and the app pods on the same logs volume) rotating logs/database.log at the same
+            # time raised "--- Logging error --- FileNotFoundError" and lost log records. Every DDL statement
+            # a migration runs is logged at WARNING, so it now appears in the job log under its site.
+            # frappe treats any non-empty value as on (frappe/utils/logger.py, v15).
+            export FRAPPE_STREAM_LOGGING=1
             list_sites() {
               {{- include "erpnext.migrate.siteList" . | nindent 14 }}
             }
