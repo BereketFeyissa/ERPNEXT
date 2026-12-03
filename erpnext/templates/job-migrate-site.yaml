@@ -232,8 +232,28 @@ spec:
             }
             # Waits for the next running migration to finish and records its result.
             collect_one() {
-              local pid code=0 site
-              wait -n -p pid "${!running[@]}" || code=$?
+              local pid="" code site p
+              while [ -z "$pid" ]; do
+                code=0
+                # A migration that ended while this shell was busy (e.g. recording another site) can be
+                # missing from the jobs wait -n looks at (seen with bash 5.1 under bash -c): it reports
+                # "no such job" for it and, once only such jobs are left, returns 127 without setting
+                # pid. wait <pid> still returns its exit code, so migrations that already ended are
+                # collected first.
+                for p in "${!running[@]}"; do
+                  if ! kill -0 "$p" 2>/dev/null; then
+                    pid="$p"
+                    wait "$p" || code=$?
+                    break
+                  fi
+                done
+                if [ -z "$pid" ]; then
+                  wait -n -p pid "${!running[@]}" 2>/dev/null || code=$?
+                  # Nothing collected and nothing found ended (e.g. a lost migration's process ID was
+                  # reused): retry after a pause instead of spinning.
+                  if [ -z "$pid" ]; then sleep 1; fi
+                fi
+              done
               hold_term
               site="${running[$pid]}"
               unset "running[$pid]"
