@@ -62,16 +62,39 @@ spec:
             fi
             echo "Migrating ${#sites[@]} site(s), {{ $parallelism }} at a time"
 
-            # Prints "on" if the site is in maintenance mode right now, "off" otherwise. Same rule as frappe:
+            # Prints the site's maintenance mode right now. Same rule as frappe: a maintenance_mode key in
             # site_config.json overrides common_site_config.json and any truthy value means on.
-            # Fails if the site's config cannot be read.
+            #   off:    not in maintenance mode
+            #   site:   on through the site's own site_config.json only
+            #   global: on through common_site_config.json, or through both files. Turning the site off
+            #           would write 0 to its site_config.json and override the global maintenance mode.
+            # Fails if a config cannot be read.
             maintenance_mode_of() {
-              local configs=()
-              if [ -f sites/common_site_config.json ]; then configs+=(sites/common_site_config.json); fi
-              configs+=("sites/$1/site_config.json")
-              jq -rs 'add | .maintenance_mode
-                | if . == null or . == false or . == 0 or . == "" or . == [] or . == {} then "off" else "on" end' \
-                "${configs[@]}"
+              local common='{}'
+              if [ -f sites/common_site_config.json ]; then
+                common=$(cat sites/common_site_config.json) || return 1
+              fi
+              jq -rn --argjson common "$common" 'def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
+                input as $site
+                | ($common.maintenance_mode | truthy) as $common_on
+                | if ($site | has("maintenance_mode")) and ($site.maintenance_mode | truthy | not) then "off"
+                  elif $common_on then "global"
+                  elif ($site.maintenance_mode | truthy) then "site"
+                  else "off" end' \
+                "sites/$1/site_config.json"
+            }
+
+            # Written before the job turns a site's maintenance mode on, written again right after, and
+            # removed once the job has turned it off again, so it only remains when a run failed or was
+            # interrupted. The next run then knows the job turned maintenance mode on, not an operator (e.g.
+            # a suspended site), and takes the site out of it after a successful migration, unless
+            # site_config.json is newer than the marker: frappe rewrites that file on every
+            # set-maintenance-mode or set-config call, so someone may have suspended the site since, and it
+            # stays in maintenance mode. If the job stops between writing the marker and turning maintenance
+            # mode on, or between turning it off and removing the marker, the marker is left with
+            # maintenance mode off and is ignored and rewritten by the next run.
+            maintenance_marker() {
+              echo "sites/$1/logs/maintenance-mode-set-by-migrate-job"
             }
 
             # Prefixes each line with [site]. frappe's progress bars redraw with \r, which left every
@@ -81,17 +104,40 @@ spec:
               sed -u -e 's/\r$//' -e 's/.*\r//' -e "s|^|[$1] |"
             }
 
-            # Prints one line counting what a site's migrate.log holds, then the first line of every record
-            # that is not a DDL statement and every traceback, so nothing beyond DDL hides in the file.
-            # frappe's record format: "<date> <time>,<ms> <LEVEL> <module> <message>".
+            # Prints one line counting what a site's migrate.log holds, then, in file order, the first line of
+            # every record that is not a DDL statement and the exception each traceback ends with, so nothing
+            # beyond DDL hides in the file. frappe's record format: "<date> <time>,<ms> <LEVEL> <module>
+            # <message>". A Python traceback is the header line, frames indented by spaces, then the
+            # exception at column 0; Python prints "Exception in thread <name>:" before an uncaught
+            # exception of a thread other than the main one (migrate's DB progress monitor is one).
             summarize_frappe_log() {
-              local file="$1" records ddl tracebacks
-              records=$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8},[0-9]+ [A-Z]+ ' "$file" || true)
-              ddl=$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8},[0-9]+ WARNING database DDL Query made to DB:' "$file" || true)
-              tracebacks=$(grep -c '^Traceback (most recent call last):' "$file" || true)
-              echo "frappe log: $ddl DDL statement(s), $((records - ddl)) other record(s), $tracebacks traceback(s) in $file"
-              grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8},[0-9]+ [A-Z]+ |^Traceback \(most recent call last\):' "$file" \
-                | grep -v ' WARNING database DDL Query made to DB:' || true
+              local file="$1" line ddl=0 other=0 tracebacks=0 in_traceback=0 thread="" lines=()
+              local record='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8},[0-9]+ [A-Z]+ '
+              if [ ! -r "$file" ]; then
+                echo "frappe log: cannot read $file"
+                return 0
+              fi
+              while IFS= read -r line || [ -n "$line" ]; do
+                if [[ $line =~ $record ]]; then
+                  if [[ $line == *" WARNING database DDL Query made to DB:"* ]]; then
+                    ddl=$((ddl + 1))
+                  else
+                    other=$((other + 1))
+                    lines+=("$line")
+                  fi
+                elif [ "$line" = "Traceback (most recent call last):" ]; then
+                  tracebacks=$((tracebacks + 1))
+                  in_traceback=1
+                elif [[ $line =~ ^Exception\ in\ thread\ (.*):$ ]]; then
+                  thread="${BASH_REMATCH[1]}"
+                elif [ "$in_traceback" = 1 ] && [[ $line =~ ^[^[:space:]] ]]; then
+                  lines+=("Traceback${thread:+ in thread $thread} ending in: $line")
+                  in_traceback=0
+                  thread=""
+                fi
+              done < "$file"
+              echo "frappe log: $ddl DDL statement(s), $other other record(s), $tracebacks traceback(s) in $file"
+              if [ "${#lines[@]}" -gt 0 ]; then printf '%s\n' "${lines[@]}"; fi
             }
 
             # bench's stdout (progress, steps and, with skipFailing, skipped patches and their tracebacks)
@@ -100,12 +146,15 @@ spec:
             # file is kept as migrate.log.1, so only the last two runs exist. After each site the job log
             # gets summarize_frappe_log's lines; if the site failed, the end of the file too. One writer per
             # site, so no two processes ever share or rotate these files. Returns non-zero if the site
-            # failed; a failed site stays in maintenance mode. A site that was already in maintenance mode
-            # (keep_maintenance=1, e.g. a suspended site) is migrated but never taken out of it.
+            # failed. $2 says what to do with maintenance mode:
+            #   set:    turn it on before and off after the migration (the site was not in it)
+            #   resume: an earlier run of this job turned it on and failed; turn it off after the migration
+            #   keep:   it was turned on by someone else (e.g. a suspended site), never turn it off
             migrate_site() {
               set -o pipefail
-              local site="$1" keep_maintenance="$2" code=0
-              local frappe_log="sites/$site/logs/migrate.log"
+              local site="$1" maintenance="$2" code=0
+              local frappe_log="sites/$site/logs/migrate.log" marker
+              marker=$(maintenance_marker "$site")
               if ! mkdir -p "sites/$site/logs"; then
                 echo "cannot create sites/$site/logs" | prefix_output "$site"
                 return 1
@@ -113,26 +162,32 @@ spec:
               mv -f "$frappe_log" "$frappe_log.1" 2>/dev/null || true
               {
                 echo "migrate job started $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >&2
-                if [ "$keep_maintenance" = 1 ]; then
-                  echo "Already in maintenance mode, it stays on after the migration"
-                else
-                  bench --site "$site" set-maintenance-mode on
-                fi \
+                case "$maintenance" in
+                  keep) echo "Already in maintenance mode, it stays on after the migration" ;;
+                  resume) echo "Still in maintenance mode from an earlier failed run of this job ($(cat "$marker" 2>/dev/null)), it is turned off after the migration" ;;
+                  *) echo "maintenance mode being turned on by migrate job $HOSTNAME" > "$marker" \
+                    && bench --site "$site" set-maintenance-mode on \
+                    && echo "maintenance mode turned on by migrate job $HOSTNAME at $(date -u '+%Y-%m-%d %H:%M:%S') UTC" > "$marker" ;;
+                esac \
                 && bench --site "$site" migrate{{ if .Values.jobs.migrate.skipFailing }} --skip-failing{{ end }} \
-                && if [ "$keep_maintenance" = 1 ]; then :; else bench --site "$site" set-maintenance-mode off; fi
+                && if [ "$maintenance" = keep ]; then :; else
+                  bench --site "$site" set-maintenance-mode off \
+                  && { rm -f "$marker" || echo "could not remove $marker, the next run ignores it because maintenance mode is off"; }
+                fi
               } 2>"$frappe_log" | prefix_output "$site" || code=$?
               {
                 summarize_frappe_log "$frappe_log"
-                if [ "$code" -ne 0 ]; then
+                if [ "$code" -ne 0 ] && [ -r "$frappe_log" ]; then
                   echo "Last 100 lines of $frappe_log:"
                   tail -n 100 "$frappe_log"
                 fi
-              } | prefix_output "$site"
+              } | prefix_output "$site" || true
               return "$code"
             }
 
             ok=()
             kept_in_maintenance=()
+            resumed=()
             failed=()
             interrupted=()
             # Failures that are not a single site's migration, kept for the summary.
@@ -140,17 +195,37 @@ spec:
             record_failure() { echo "[FAILED] $1"; other_failures+=("$1"); }
             declare -A running=()  # pid -> site
             declare -A handled=()  # site -> 1 once it was started or skipped
-            declare -A keep=()     # site -> 1 if it was already in maintenance mode
+            declare -A maintenance=()  # site -> set, resume or keep (see migrate_site)
+            declare -A outcome=()      # failed or interrupted site -> its line in the summary
+            # Prints the maintenance mode of a site that failed or was interrupted, read from its config:
+            # it may have stopped before maintenance mode was turned on (mkdir, writing the marker or
+            # set-maintenance-mode on failed).
+            state_after_failure() {
+              local mode
+              if ! mode=$(maintenance_mode_of "$1" 2>/dev/null); then
+                echo "maintenance mode unknown, its site config cannot be read"
+              elif [ "$mode" = off ]; then
+                echo "not in maintenance mode"
+              else
+                echo "left in maintenance mode"
+              fi
+            }
             # Records the result of the migration of one finished site.
             record_result() {
               local site="$1" code="$2"
               if [ "$code" -eq 0 ]; then
                 echo "[OK] $site"
                 ok+=("$site")
-                if [ "${keep[$site]:-}" = 1 ]; then kept_in_maintenance+=("$site"); fi
+                case "${maintenance[$site]:-}" in
+                  keep) kept_in_maintenance+=("$site") ;;
+                  resume) resumed+=("$site") ;;
+                esac
               else
-                echo "[FAILED] $site (exit code $code, left in maintenance mode)"
+                local state
+                state=$(state_after_failure "$site")
+                echo "[FAILED] $site (exit code $code, $state)"
                 failed+=("$site")
+                outcome[$site]="Migration failed, $state"
               fi
             }
             # Waits for the next running migration to finish and records its result.
@@ -176,15 +251,28 @@ spec:
               echo "Summary: ${#ok[@]} of ${#sites[@]} site(s) migrated"
               print_sites "Migrated" "${ok[@]}"
               print_sites "Migrated, kept in maintenance mode because it was already on" "${kept_in_maintenance[@]}"
-              print_sites "Migration failed, left in maintenance mode" "${failed[@]}"
-              print_sites "Interrupted, left in maintenance mode" "${interrupted[@]}"
+              print_sites "Migrated, taken out of the maintenance mode an earlier failed run left on" "${resumed[@]}"
+              # Failed and interrupted sites, grouped by their summary line.
+              local label other group
+              declare -A printed=()
+              for site in "${failed[@]}" "${interrupted[@]}"; do
+                label="${outcome[$site]}"
+                if [ -n "${printed[$label]:-}" ]; then continue; fi
+                printed[$label]=1
+                group=()
+                for other in "${failed[@]}" "${interrupted[@]}"; do
+                  if [ "${outcome[$other]}" = "$label" ]; then group+=("$other"); fi
+                done
+                print_sites "$label" "${group[@]}"
+              done
               print_sites "Not started" "${not_started[@]}"
               for failure in "${other_failures[@]}"; do echo "  Failed: $failure"; done
             }
 
             # bash runs as PID 1, which ignores SIGTERM unless it is trapped. On pod deletion or eviction,
             # stop every running migration, report what was cut off and exit, instead of being killed
-            # without a summary when the grace period ends. Interrupted sites stay in maintenance mode.
+            # without a summary when the grace period ends. Interrupted sites stay in maintenance mode if
+            # it was on.
             # The handler runs at once while waiting for migrations; during the cache flush it runs when
             # the current bench command finishes.
             on_term() {
@@ -193,13 +281,16 @@ spec:
               # Without job control every child shares this shell's process group, so this reaches
               # the migrate subshells and the bench processes they started. The shell ignores it.
               kill -TERM 0 2>/dev/null || true
-              local pid
+              local pid site state
               for pid in "${!running[@]}"; do
+                site="${running[$pid]}"
                 if wait "$pid"; then
-                  record_result "${running[$pid]}" 0
+                  record_result "$site" 0
                 else
-                  echo "[INTERRUPTED] ${running[$pid]}"
-                  interrupted+=("${running[$pid]}")
+                  state=$(state_after_failure "$site")
+                  echo "[INTERRUPTED] $site ($state)"
+                  interrupted+=("$site")
+                  outcome[$site]="Interrupted, $state"
                 fi
               done
               running=()
@@ -215,8 +306,22 @@ spec:
                 record_failure "$site: could not read maintenance_mode from its site config, not migrated"
                 continue
               fi
-              if [ "$mode" = on ]; then keep[$site]=1; fi
-              migrate_site "$site" "${keep[$site]:-0}" &
+              case "$mode" in
+                off) maintenance[$site]=set ;;
+                # Only the site's own maintenance_mode can be turned off without overriding a global one.
+                site)
+                  marker=$(maintenance_marker "$site")
+                  if [ ! -f "$marker" ]; then
+                    maintenance[$site]=keep
+                  elif [ "sites/$site/site_config.json" -nt "$marker" ]; then
+                    echo "[$site] $marker exists, but site_config.json changed after this job turned maintenance mode on (e.g. the site was suspended since)"
+                    maintenance[$site]=keep
+                  else
+                    maintenance[$site]=resume
+                  fi ;;
+                *) maintenance[$site]=keep ;;
+              esac
+              migrate_site "$site" "${maintenance[$site]}" &
               running[$!]="$site"
             done
             while [ "${#running[@]}" -gt 0 ]; do collect_one; done
