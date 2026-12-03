@@ -68,20 +68,49 @@ spec:
             #   site:   on through the site's own site_config.json only
             #   global: on through common_site_config.json, or through both files. Turning the site off
             #           would write 0 to its site_config.json and override the global maintenance mode.
-            # Fails if a config cannot be read.
+            # Fails if a config cannot be read. The files are parsed by the bench's Python with json.load,
+            # as frappe does: jq 1.6 accepts a file with bytes after the JSON (e.g. NULs) that frappe
+            # rejects as invalid.
             maintenance_mode_of() {
-              local common='{}'
-              if [ -f sites/common_site_config.json ]; then
-                common=$(cat sites/common_site_config.json) || return 1
-              fi
-              jq -rn --argjson common "$common" 'def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
-                input as $site
-                | ($common.maintenance_mode | truthy) as $common_on
-                | if ($site | has("maintenance_mode")) and ($site.maintenance_mode | truthy | not) then "off"
-                  elif $common_on then "global"
-                  elif ($site.maintenance_mode | truthy) then "site"
-                  else "off" end' \
-                "sites/$1/site_config.json"
+              env/bin/python -c '
+            import json, os, sys
+            try:
+                common = {}
+                if os.path.exists("sites/common_site_config.json"):
+                    with open("sites/common_site_config.json") as f:
+                        common = json.load(f)
+                with open(sys.argv[1]) as f:
+                    site = json.load(f)
+            except Exception as error:
+                sys.exit(f"cannot read the site config: {error}")
+            if "maintenance_mode" in site and not site["maintenance_mode"]:
+                print("off")
+            elif common.get("maintenance_mode"):
+                print("global")
+            elif site.get("maintenance_mode"):
+                print("site")
+            else:
+                print("off")
+            ' "sites/$1/site_config.json"
+            }
+
+            # frappe rewrites site_config.json in place (open with "w", then write). Right after
+            # set-maintenance-mode on, the next bench command in this job read the new JSON followed by
+            # extra bytes from the sites volume, rejected it ("site_config.json is invalid", then "db_name
+            # missing") and failed, although the file read correctly afterwards. Waits until frappe's
+            # parser reads maintenance mode as $2 (on or off), for up to 60 seconds.
+            wait_for_maintenance_mode() {
+              local site="$1" want="$2" mode i
+              for i in $(seq 60); do
+                if mode=$(maintenance_mode_of "$site" 2>/dev/null); then
+                  case "$want:$mode" in
+                    on:site|on:global|off:off) return 0 ;;
+                  esac
+                fi
+                sleep 1
+              done
+              echo "sites/$site/site_config.json does not read as maintenance mode $want 60 seconds after set-maintenance-mode $want: $(maintenance_mode_of "$site" 2>&1)"
+              return 1
             }
 
             # Written before the job turns a site's maintenance mode on, written again right after, and
@@ -169,11 +198,13 @@ spec:
                   resume) echo "Still in maintenance mode from an earlier failed run of this job ($(cat "$marker" 2>/dev/null)), it is turned off after the migration" ;;
                   *) echo "maintenance mode being turned on by migrate job $HOSTNAME" > "$marker" \
                     && bench --site "$site" set-maintenance-mode on \
+                    && wait_for_maintenance_mode "$site" on \
                     && echo "maintenance mode turned on by migrate job $HOSTNAME at $(date -u '+%Y-%m-%d %H:%M:%S') UTC" > "$marker" ;;
                 esac \
                 && bench --site "$site" migrate{{ if .Values.jobs.migrate.skipFailing }} --skip-failing{{ end }} \
                 && if [ "$maintenance" = keep ]; then :; else
                   bench --site "$site" set-maintenance-mode off \
+                  && wait_for_maintenance_mode "$site" off \
                   && { rm -f "$marker" || echo "could not remove $marker, the next run ignores it because maintenance mode is off"; }
                 fi
               } 2>"$frappe_log" | prefix_output "$site" || code=$?
@@ -301,7 +332,7 @@ spec:
             # the current bench command finishes.
             # Between hold_term and release_term a site is moved from one list to another (running, handled,
             # the results). SIGTERM there would print a summary without that site, so it is held back until
-            # release_term. Recording a failed site runs jq, so that section can take a moment.
+            # release_term. Recording a failed site reads its site config, so that section can take a moment.
             term_held=0
             term_pending=0
             hold_term() { term_held=1; }
@@ -339,7 +370,7 @@ spec:
 
             for site in "${sites[@]}"; do
               if [ "${#running[@]}" -ge {{ $parallelism }} ]; then collect_one; fi
-              # Read before the site counts as handled, so SIGTERM during this jq leaves it "Not started".
+              # Read before the site counts as handled, so SIGTERM during this read leaves it "Not started".
               mode=$(maintenance_mode_of "$site") || mode=unreadable
               case "$mode" in
                 off) maintenance[$site]=set ;;
