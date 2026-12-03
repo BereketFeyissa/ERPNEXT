@@ -458,11 +458,18 @@ jobs:
     # After migration, run `bench --site all clear-website-cache` and `bench --site all clear-cache`
     enableCacheFlush: false
     # Number of sites migrated at the same time (must be >= 1). A site whose migration fails is
-    # left in maintenance mode, the remaining sites continue and the job exits non-zero at the end.
+    # left in maintenance mode (unless it failed before maintenance mode was turned on; the summary
+    # says which), the remaining sites continue and the job exits non-zero at the end.
     # Parallel migrations share this job's `resources` and the database, so size them to match.
     # A site that is already in maintenance mode (e.g. suspended) is migrated but stays in maintenance
     # mode. The job fails when no site is selected. On SIGTERM it stops the running migrations (those
-    # sites stay in maintenance mode), prints the summary and exits.
+    # sites stay in maintenance mode if it was on), prints the summary and exits.
+    # When the job turns a site's maintenance mode on, it writes
+    # sites/<site>/logs/maintenance-mode-set-by-migrate-job and removes it after turning maintenance
+    # mode off. A site a failed or interrupted run left in maintenance mode therefore keeps that file,
+    # and the next run takes it out of maintenance mode once its migration succeeds, unless the site's
+    # site_config.json was written after that file (e.g. `bench --site <site> set-maintenance-mode on`
+    # to suspend it): then it stays in maintenance mode.
     parallelism: 1
     backoffLimit: 0
     resources: {}
