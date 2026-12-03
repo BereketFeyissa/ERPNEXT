@@ -463,7 +463,7 @@ jobs:
     # Parallel migrations share this job's `resources` and the database, so size them to match.
     # A site that is already in maintenance mode (e.g. suspended) is migrated but stays in maintenance
     # mode. The job fails when no site is selected. On SIGTERM it stops the running migrations (those
-    # sites stay in maintenance mode), prints the summary and exits.
+    # sites stay in maintenance mode if it was on), prints the summary and exits.
     # When the job turns a site's maintenance mode on, it writes
     # sites/<site>/logs/maintenance-mode-set-by-migrate-job and removes it after turning maintenance
     # mode off. A site a failed or interrupted run left in maintenance mode therefore keeps that file,

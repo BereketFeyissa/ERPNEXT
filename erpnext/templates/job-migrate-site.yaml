@@ -92,7 +92,9 @@ spec:
             # set-maintenance-mode or set-config call, so someone may have suspended the site since, and it
             # stays in maintenance mode. If the job stops between writing the marker and turning maintenance
             # mode on, or between turning it off and removing the marker, the marker is left with
-            # maintenance mode off and is ignored and rewritten by the next run.
+            # maintenance mode off and is ignored and rewritten by the next run. If it stops after
+            # set-maintenance-mode on wrote site_config.json but before the marker is written again, the
+            # marker is older than site_config.json and the next run keeps the site in maintenance mode.
             maintenance_marker() {
               echo "sites/$1/logs/maintenance-mode-set-by-migrate-job"
             }
