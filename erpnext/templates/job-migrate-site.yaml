@@ -234,9 +234,11 @@ spec:
             collect_one() {
               local pid code=0 site
               wait -n -p pid "${!running[@]}" || code=$?
+              hold_term
               site="${running[$pid]}"
               unset "running[$pid]"
               record_result "$site" "$code"
+              release_term
             }
 
             # Prints "  <label>: N site(s): a b c" when at least one site is given.
@@ -277,7 +279,21 @@ spec:
             # it was on.
             # The handler runs at once while waiting for migrations; during the cache flush it runs when
             # the current bench command finishes.
+            # Between hold_term and release_term a site is moved from one list to another (running, handled,
+            # the results). SIGTERM there would print a summary without that site, so it is held back until
+            # release_term. Recording a failed site runs jq, so that section can take a moment.
+            term_held=0
+            term_pending=0
+            hold_term() { term_held=1; }
+            release_term() {
+              term_held=0
+              if [ "$term_pending" = 1 ]; then on_term; fi
+            }
             on_term() {
+              if [ "$term_held" = 1 ]; then
+                term_pending=1
+                return
+              fi
               trap '' TERM
               echo "[FAILED] Received SIGTERM, stopping ${#running[@]} running migration(s)"
               # Without job control every child shares this shell's process group, so this reaches
@@ -303,11 +319,8 @@ spec:
 
             for site in "${sites[@]}"; do
               if [ "${#running[@]}" -ge {{ $parallelism }} ]; then collect_one; fi
-              handled[$site]=1
-              if ! mode=$(maintenance_mode_of "$site"); then
-                record_failure "$site: could not read maintenance_mode from its site config, not migrated"
-                continue
-              fi
+              # Read before the site counts as handled, so SIGTERM during this jq leaves it "Not started".
+              mode=$(maintenance_mode_of "$site") || mode=unreadable
               case "$mode" in
                 off) maintenance[$site]=set ;;
                 # Only the site's own maintenance_mode can be turned off without overriding a global one.
@@ -321,10 +334,18 @@ spec:
                   else
                     maintenance[$site]=resume
                   fi ;;
+                unreadable) ;;
                 *) maintenance[$site]=keep ;;
               esac
-              migrate_site "$site" "${maintenance[$site]}" &
-              running[$!]="$site"
+              hold_term
+              handled[$site]=1
+              if [ "$mode" = unreadable ]; then
+                record_failure "$site: could not read maintenance_mode from its site config, not migrated"
+              else
+                migrate_site "$site" "${maintenance[$site]}" &
+                running[$!]="$site"
+              fi
+              release_term
             done
             while [ "${#running[@]}" -gt 0 ]; do collect_one; done
             {{- if .Values.jobs.migrate.enableCacheFlush }}
