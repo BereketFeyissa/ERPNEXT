@@ -98,13 +98,20 @@ spec:
             # set-maintenance-mode on, the next bench command in this job read the new JSON followed by
             # extra bytes from the sites volume, rejected it ("site_config.json is invalid", then "db_name
             # missing") and failed, although the file read correctly afterwards. Waits until frappe's
-            # parser reads maintenance mode as $2 (on or off), for up to 60 seconds.
+            # parser reads maintenance mode as $2 (on or off), for up to 60 seconds, and says how long it
+            # took if the first read was not correct. The marker is rewritten before waiting after "on":
+            # otherwise a wait that times out leaves site_config.json newer than the marker, and the next
+            # run would keep the site in maintenance mode as if it had been suspended.
             wait_for_maintenance_mode() {
-              local site="$1" want="$2" mode i
+              local site="$1" want="$2" mode i start=$SECONDS
               for i in $(seq 60); do
                 if mode=$(maintenance_mode_of "$site" 2>/dev/null); then
                   case "$want:$mode" in
-                    on:site|on:global|off:off) return 0 ;;
+                    on:site|on:global|off:off)
+                      if [ "$i" -gt 1 ]; then
+                        echo "sites/$site/site_config.json read as maintenance mode $want $((SECONDS - start)) s after set-maintenance-mode $want"
+                      fi
+                      return 0 ;;
                   esac
                 fi
                 sleep 1
@@ -198,8 +205,8 @@ spec:
                   resume) echo "Still in maintenance mode from an earlier failed run of this job ($(cat "$marker" 2>/dev/null)), it is turned off after the migration" ;;
                   *) echo "maintenance mode being turned on by migrate job $HOSTNAME" > "$marker" \
                     && bench --site "$site" set-maintenance-mode on \
-                    && wait_for_maintenance_mode "$site" on \
-                    && echo "maintenance mode turned on by migrate job $HOSTNAME at $(date -u '+%Y-%m-%d %H:%M:%S') UTC" > "$marker" ;;
+                    && echo "maintenance mode turned on by migrate job $HOSTNAME at $(date -u '+%Y-%m-%d %H:%M:%S') UTC" > "$marker" \
+                    && wait_for_maintenance_mode "$site" on ;;
                 esac \
                 && bench --site "$site" migrate{{ if .Values.jobs.migrate.skipFailing }} --skip-failing{{ end }} \
                 && if [ "$maintenance" = keep ]; then :; else
