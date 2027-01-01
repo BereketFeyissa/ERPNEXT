@@ -405,30 +405,57 @@ jobs:
     withFiles: true
     backoffLimit: 0
     # Optional schedule for running backup as a CronJob (Cron expression). When set,
-    # the template will render a CronJob instead of a one-shot Job.
+    # the template will render a CronJob instead of a one-shot Job. Both run the same script.
     schedule: ""
-    # Optional history limits when using CronJob
+    # What the CronJob does when a run is due while the previous one is still running:
+    # "Forbid" (default) skips the new run, "Allow" runs both at the same time (they then race in the
+    # cleanup of old backups), "Replace" stops the running one and starts the new one.
+    concurrencyPolicy: "Forbid"
+    # Optional history limits when using CronJob. 0 keeps no finished jobs; null leaves the
+    # Kubernetes default.
     successfulJobsHistoryLimit: 3
     failedJobsHistoryLimit: 1
     # How to select sites to back up. Options:
-    # - "single": backup a single site specified by `siteName` (default)
-    # - "all": iterate over all directories in `sites/` and back up each site
-    # - "regex": iterate over all sites and back up those matching `sitesRegex` (Go regex)
-    # - "list": back up site names listed in `sites`
+    # - "single": backup a single site specified by `siteName` (default; must not be empty)
+    # - "all": back up every directory in `sites/` that contains a site_config.json
+    # - "regex": back up the sites of "all" whose name matches `sitesRegex`
+    # - "list": back up site names listed in `sites` (must not be empty)
+    # Any other value fails the render.
+    # Sites are backed up one after the other. A site whose backup fails does not stop the others:
+    # every site gets an "[OK] <site>" or "[FAILED] <site> (exit code N)" line, a summary follows,
+    # and the job exits non-zero when any site failed or no site was selected. On SIGTERM (pod
+    # deleted or evicted) it stops the running backup, prints "[INTERRUPTED] <site>" and the
+    # summary, and exits 143.
     mode: "single"
     # List of site names when mode == "list"
     sites: []
-    # Regex to match site names when mode == "regex"
+    # Regex to match site names when mode == "regex". Matched with `grep -E` (POSIX extended
+    # regex, unanchored), e.g. "^site[0-9]+\\.example\\.com$". An invalid regex fails the job.
     sitesRegex: ""
-    # Optional base path to save backup files.  The job will create a
-    # subdirectory named after each site (dots replaced with underscores),
-    # then a timestamped subdirectory for each backup run, placing files inside.  e.g.
-    #   /backups/test_com/20260309_070013-test_com/20260309_070013-test_com-*
-    # Leave empty to use default bench behavior.
+    # Optional base path to save backup files. The job creates a subdirectory named after each
+    # site (dots replaced with underscores), then a timestamped subdirectory
+    # (DD_MM_YYYY-HH_MM_SS-<site>) for each backup, and bench puts the files inside. e.g.
+    #   /backups/test_com/09_03_2026-07_00_13-test_com/20260309_070013-test_com-database.sql.gz
+    # (the file names are bench's own). While a backup runs, its subdirectory holds a file named
+    # BACKUP_INCOMPLETE, removed when the backup succeeds. When a backup fails or is interrupted,
+    # the job removes that subdirectory; if the job is killed before it can (SIGKILL, node loss),
+    # BACKUP_INCOMPLETE stays to mark it, and that folder can be the newest one for the site until
+    # the next successful backup: restore procedures and uploaders must skip folders that contain
+    # BACKUP_INCOMPLETE. A site whose name differs only in "." versus "_" from another site in
+    # sites/ (a.b and a_b) would share a subdirectory with it: it is not backed up and is reported
+    # as failed, whether or not the other site is selected too.
+    # Leave empty to use bench's default location, sites/<site>/private/backups/ (or the
+    # site's own backup_path config), with no subdirectories.
     backupPath: ""
     # Optional: compress private and public backup files (adds --compress to bench backup)
     compress: false
-    # Optional: delete backup files older than this many minutes (adds find ... -mmin +<olderThan> -exec rm -rf {} \; to job command)
+    # Optional: after a site's backup succeeded, delete that site's timestamped backup
+    # subdirectories in <backupPath>/<site>/ that were last modified more than this many minutes
+    # ago (find -mmin), including incomplete ones. The backup just taken, <backupPath>/<site>/
+    # itself and anything else are never deleted. Needs backupPath: a value above 0 without
+    # backupPath fails the render. A failed deletion prints a [WARN] line and appears in the
+    # summary, but does not fail the job. A quoted value is read in base 10 ("010" is 10).
+    # 0 keeps all backups.
     olderThan: 0
     resources: {}
     annotations: {}
